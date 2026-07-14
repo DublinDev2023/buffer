@@ -1,0 +1,123 @@
+dotnet add package OpenTelemetry.Extensions.Hosting
+dotnet add package OpenTelemetry.Exporter.Prometheus.AspNetCore
+dotnet add package OpenTelemetry.Instrumentation.AspNetCore
+dotnet add package OpenTelemetry.Instrumentation.Runtime
+
+---
+
+using OpenTelemetry.Metrics;
+
+public static class MetricsRegistration
+{
+    public static IServiceCollection AddApplicationMetrics(
+        this IServiceCollection services)
+    {
+        services
+            .AddOpenTelemetry()
+            .WithMetrics(metrics =>
+            {
+                metrics
+                    .AddAspNetCoreInstrumentation()
+                    .AddRuntimeInstrumentation()
+                    .AddPrometheusExporter();
+            });
+
+        return services;
+    }
+}
+
+---
+
+using OpenTelemetry.Metrics;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services
+    .AddOpenTelemetry()
+    .WithMetrics(metrics =>
+    {
+        metrics
+            .AddAspNetCoreInstrumentation()
+            .AddRuntimeInstrumentation()
+            .AddPrometheusExporter();
+    });
+
+var app = builder.Build();
+
+app.MapPrometheusScrapingEndpoint("/metrics");
+
+app.MapGet("/hello", () => Results.Ok("Hello"));
+
+app.Run();
+
+---
+
+curl http://localhost:<your-port>/metrics
+
+
+builder.Services.AddApplicationServices(configuration);
+builder.Services.AddDataAccess(configuration);
+builder.Services.AddApplicationMetrics();
+
+---
+
+using System.Diagnostics.Metrics;
+
+public sealed class ApplicationMetrics
+{
+    private readonly Counter<long> _processedItems;
+
+    public ApplicationMetrics(IMeterFactory meterFactory)
+    {
+        var meter = meterFactory.Create("MyCompany.MyApplication");
+
+        _processedItems = meter.CreateCounter<long>(
+            "items.processed",
+            unit: "{item}",
+            description: "Number of processed items");
+    }
+
+    public void ItemProcessed(string outcome)
+    {
+        _processedItems.Add(
+            1,
+            new KeyValuePair<string, object?>("outcome", outcome));
+    }
+}
+
+--
+
+builder.Services.AddSingleton<ApplicationMetrics>();
+
+---
+
+metrics
+    .AddMeter("MyCompany.MyApplication")
+    .AddAspNetCoreInstrumentation()
+    .AddRuntimeInstrumentation()
+    .AddPrometheusExporter();
+
+----
+
+public sealed class Processor
+{
+    private readonly ApplicationMetrics _metrics;
+
+    public Processor(ApplicationMetrics metrics)
+    {
+        _metrics = metrics;
+    }
+
+    public void Process()
+    {
+        // Existing processing...
+
+        _metrics.ItemProcessed("success");
+    }
+}
+
+---
+
+
+
+
