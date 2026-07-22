@@ -1,123 +1,372 @@
+--1
+
 dotnet add package OpenTelemetry.Extensions.Hosting
 dotnet add package OpenTelemetry.Exporter.Prometheus.AspNetCore
 dotnet add package OpenTelemetry.Instrumentation.AspNetCore
 dotnet add package OpenTelemetry.Instrumentation.Runtime
+dotnet add package OpenTelemetry.Instrumentation.Process
 
----
 
-using OpenTelemetry.Metrics;
+--2
+// ================================================================
+// NuGet packages
+// ================================================================
+//
+// OpenTelemetry.Extensions.Hosting
+// OpenTelemetry.Exporter.Prometheus.AspNetCore
+// OpenTelemetry.Instrumentation.AspNetCore
+// OpenTelemetry.Instrumentation.Runtime
+// OpenTelemetry.Instrumentation.Process
+//
+// ================================================================
 
-public static class MetricsRegistration
-{
-    public static IServiceCollection AddApplicationMetrics(
-        this IServiceCollection services)
-    {
-        services
-            .AddOpenTelemetry()
-            .WithMetrics(metrics =>
-            {
-                metrics
-                    .AddAspNetCoreInstrumentation()
-                    .AddRuntimeInstrumentation()
-                    .AddPrometheusExporter();
-            });
 
-        return services;
-    }
-}
-
----
+// ================================================================
+// File: Program.cs
+// ================================================================
 
 using OpenTelemetry.Metrics;
+using OpenTelemetry.Resources;
 
 var builder = WebApplication.CreateBuilder(args);
 
+// Register your metrics wrapper.
+// Use Singleton because Meter and its instruments should normally be
+// created once and reused throughout the application.
+builder.Services.AddSingleton<ApplicationMetrics>();
+
 builder.Services
     .AddOpenTelemetry()
+    .ConfigureResource(resource =>
+    {
+        resource.AddService(
+            serviceName: "superharness-api",
+            serviceVersion: "1.0.0",
+            serviceInstanceId:
+                Environment.GetEnvironmentVariable("HOSTNAME")
+                ?? Environment.MachineName);
+
+        resource.AddAttributes(
+        [
+            new KeyValuePair<string, object>(
+                "deployment.environment",
+                builder.Environment.EnvironmentName),
+
+            new KeyValuePair<string, object>(
+                "application",
+                "superharness")
+        ]);
+    })
     .WithMetrics(metrics =>
     {
-        metrics
-            .AddAspNetCoreInstrumentation()
-            .AddRuntimeInstrumentation()
-            .AddPrometheusExporter();
+        // Collect the custom metrics defined by ApplicationMetrics.
+        metrics.AddMeter(ApplicationMetrics.MeterName);
+
+        // Automatically collect ASP.NET Core request metrics.
+        metrics.AddAspNetCoreInstrumentation();
+
+        // Automatically collect CLR/.NET runtime metrics:
+        // GC, allocations, thread pool, assemblies, exceptions, etc.
+        metrics.AddRuntimeInstrumentation();
+
+        // Automatically collect process metrics:
+        // CPU time, memory and other process-level data.
+        metrics.AddProcessInstrumentation();
+
+        // Expose the metrics in Prometheus format.
+        metrics.AddPrometheusExporter();
     });
+
+builder.Services.AddControllers();
 
 var app = builder.Build();
 
+// Prometheus/Alloy will scrape:
+//
+//     http://your-application:8080/metrics
+//
+// Do not normally expose this endpoint publicly.
+// Limit access with OpenShift NetworkPolicy, service configuration,
+// ingress rules or another internal-network control.
 app.MapPrometheusScrapingEndpoint("/metrics");
 
-app.MapGet("/hello", () => Results.Ok("Hello"));
+app.MapControllers();
+
+
+// ------------------------------------------------
+// Small POC endpoints
+// ------------------------------------------------
+
+// Produces counter and duration metrics.
+app.MapPost(
+    "/poc/process",
+    async (
+        PocRequest request,
+        ApplicationMetrics metrics,
+        CancellationToken cancellationToken) =>
+    {
+        metrics.RecordRequestReceived(request.Operation);
+
+        using var measurement =
+            metrics.MeasureOperation(request.Operation);
+
+        try
+        {
+            // Replace this with your actual operation.
+            await Task.Delay(
+                Random.Shared.Next(50, 500),
+                cancellationToken);
+
+            if (request.ShouldFail)
+            {
+                throw new InvalidOperationException(
+                    "POC failure requested.");
+            }
+
+            metrics.RecordOperationCompleted(
+                operation: request.Operation,
+                result: "success");
+
+            return Results.Ok(
+                new
+                {
+                    message = "Metric recorded",
+                    operation = request.Operation
+                });
+        }
+        catch
+        {
+            metrics.RecordOperationCompleted(
+                operation: request.Operation,
+                result: "failure");
+
+            throw;
+        }
+    });
+
+// Sets a queue-depth gauge for testing.
+app.MapPost(
+    "/poc/queue-depth/{queue}/{value:int}",
+    (
+        string queue,
+        int value,
+        ApplicationMetrics metrics) =>
+    {
+        metrics.SetQueueDepth(queue, value);
+
+        return Results.Ok(
+            new
+            {
+                queue,
+                depth = value
+            });
+    });
+
+// Makes it easy to verify that the application is running.
+app.MapGet(
+    "/",
+    () => Results.Ok(
+        new
+        {
+            application = "superharness-api",
+            metricsEndpoint = "/metrics"
+        }));
 
 app.Run();
 
----
+public sealed record PocRequest(
+    string Operation = "test",
+    bool ShouldFail = false);
 
-curl http://localhost:<your-port>/metrics
 
+// ================================================================
+// File: ApplicationMetrics.cs
+// ================================================================
 
-builder.Services.AddApplicationServices(configuration);
-builder.Services.AddDataAccess(configuration);
-builder.Services.AddApplicationMetrics();
-
----
-
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Diagnostics.Metrics;
 
-public sealed class ApplicationMetrics
+public sealed class ApplicationMetrics : IDisposable
 {
-    private readonly Counter<long> _processedItems;
+    public const string MeterName = "Superharness.Application";
 
-    public ApplicationMetrics(IMeterFactory meterFactory)
+    private readonly Meter _meter;
+
+    // Counter:
+    // A value that only increases.
+    private readonly Counter<long> _requestsReceived;
+
+    // Counter split by result=success/failure.
+    private readonly Counter<long> _operationsCompleted;
+
+    // Histogram:
+    // Records a distribution of operation durations.
+    private readonly Histogram<double> _operationDuration;
+
+    // UpDownCounter:
+    // Useful for work currently in progress.
+    private readonly UpDownCounter<long> _operationsInProgress;
+
+    // Data backing our observable queue-depth gauge.
+    private readonly ConcurrentDictionary<string, int> _queueDepths =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private readonly ObservableGauge<int> _queueDepthGauge;
+
+    public ApplicationMetrics()
     {
-        var meter = meterFactory.Create("MyCompany.MyApplication");
+        _meter = new Meter(
+            name: MeterName,
+            version: "1.0.0");
 
-        _processedItems = meter.CreateCounter<long>(
-            "items.processed",
+        _requestsReceived = _meter.CreateCounter<long>(
+            name: "superharness.requests.received",
+            unit: "{request}",
+            description: "Number of requests received by the application.");
+
+        _operationsCompleted = _meter.CreateCounter<long>(
+            name: "superharness.operations.completed",
+            unit: "{operation}",
+            description: "Number of completed operations.");
+
+        _operationDuration = _meter.CreateHistogram<double>(
+            name: "superharness.operation.duration",
+            unit: "s",
+            description: "Duration of application operations in seconds.");
+
+        _operationsInProgress = _meter.CreateUpDownCounter<long>(
+            name: "superharness.operations.in_progress",
+            unit: "{operation}",
+            description: "Number of operations currently being processed.");
+
+        _queueDepthGauge = _meter.CreateObservableGauge(
+            name: "superharness.queue.depth",
+            observeValues: ObserveQueueDepths,
             unit: "{item}",
-            description: "Number of processed items");
+            description: "Current number of items in an application queue.");
     }
 
-    public void ItemProcessed(string outcome)
+    public void RecordRequestReceived(string operation)
     {
-        _processedItems.Add(
-            1,
-            new KeyValuePair<string, object?>("outcome", outcome));
+        _requestsReceived.Add(
+            delta: 1,
+            new KeyValuePair<string, object?>(
+                "operation",
+                NormaliseLabel(operation)));
+    }
+
+    public IDisposable MeasureOperation(string operation)
+    {
+        string safeOperation = NormaliseLabel(operation);
+
+        _operationsInProgress.Add(
+            delta: 1,
+            new KeyValuePair<string, object?>(
+                "operation",
+                safeOperation));
+
+        return new OperationMeasurement(
+            safeOperation,
+            _operationDuration,
+            _operationsInProgress);
+    }
+
+    public void RecordOperationCompleted(
+        string operation,
+        string result)
+    {
+        _operationsCompleted.Add(
+            delta: 1,
+            new KeyValuePair<string, object?>(
+                "operation",
+                NormaliseLabel(operation)),
+            new KeyValuePair<string, object?>(
+                "result",
+                NormaliseLabel(result)));
+    }
+
+    public void SetQueueDepth(
+        string queue,
+        int depth)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(queue);
+
+        _queueDepths[NormaliseLabel(queue)] =
+            Math.Max(0, depth);
+    }
+
+    private IEnumerable<Measurement<int>> ObserveQueueDepths()
+    {
+        foreach ((string queue, int depth) in _queueDepths)
+        {
+            yield return new Measurement<int>(
+                depth,
+                new KeyValuePair<string, object?>(
+                    "queue",
+                    queue));
+        }
+    }
+
+    private static string NormaliseLabel(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return "unknown";
+        }
+
+        // Do not put IDs, usernames, URLs or exception messages into labels.
+        // Labels should have a small, controlled number of possible values.
+        return value.Trim().ToLowerInvariant();
+    }
+
+    public void Dispose()
+    {
+        _meter.Dispose();
+    }
+
+    private sealed class OperationMeasurement : IDisposable
+    {
+        private readonly string _operation;
+        private readonly Histogram<double> _duration;
+        private readonly UpDownCounter<long> _inProgress;
+        private readonly long _startedAt;
+
+        private int _disposed;
+
+        public OperationMeasurement(
+            string operation,
+            Histogram<double> duration,
+            UpDownCounter<long> inProgress)
+        {
+            _operation = operation;
+            _duration = duration;
+            _inProgress = inProgress;
+            _startedAt = Stopwatch.GetTimestamp();
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            double elapsedSeconds =
+                Stopwatch.GetElapsedTime(_startedAt).TotalSeconds;
+
+            var operationTag =
+                new KeyValuePair<string, object?>(
+                    "operation",
+                    _operation);
+
+            _duration.Record(
+                elapsedSeconds,
+                operationTag);
+
+            _inProgress.Add(
+                delta: -1,
+                operationTag);
+        }
     }
 }
-
---
-
-builder.Services.AddSingleton<ApplicationMetrics>();
-
----
-
-metrics
-    .AddMeter("MyCompany.MyApplication")
-    .AddAspNetCoreInstrumentation()
-    .AddRuntimeInstrumentation()
-    .AddPrometheusExporter();
-
-----
-
-public sealed class Processor
-{
-    private readonly ApplicationMetrics _metrics;
-
-    public Processor(ApplicationMetrics metrics)
-    {
-        _metrics = metrics;
-    }
-
-    public void Process()
-    {
-        // Existing processing...
-
-        _metrics.ItemProcessed("success");
-    }
-}
-
----
-
-
-
-
