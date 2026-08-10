@@ -1,79 +1,36 @@
 using System;
-using System.IO;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.StaticFiles;
-using Microsoft.Extensions.Logging;
+using System.Collections.Generic;
+using System.Linq;
 
-namespace AspnetCoreMvcForumApp.Controllers
+namespace AspnetCoreMvcForumApp.Services
 {
-    public class AvatarController : Controller
+    public class DateTimeService
     {
-        private readonly string _webRootPath;
-        private readonly ILogger<AvatarController> _logger;
+        private readonly IReadOnlyDictionary<string, string> _dateTimeFormats =
+            new Dictionary<string, string>
+            {
+                ["Year-Month-Day"] = "yy-MM-dd HH:mm:ss",
+                ["Day-Month-Year"] = "dd-MM-yy HH:mm:ss",
+                ["Month-Day-Year"] = "MM-dd-yy HH:mm:ss"
+            };
 
-        public AvatarController(
-            IWebHostEnvironment env,
-            ILogger<AvatarController> logger)
+        public string GetDefaultDateTimeFormat() =>
+            _dateTimeFormats["Year-Month-Day"];
+
+        public IReadOnlyDictionary<string, string> GetDateTimeFormats() =>
+            _dateTimeFormats;
+
+        public bool IsValidFormat(string dateTimeFormat) =>
+            _dateTimeFormats.Any(pair => pair.Value == dateTimeFormat);
+
+        public string GetCurrentDate(string dateTimeFormat)
         {
-            _webRootPath = Path.GetFullPath(env.WebRootPath);
-            _logger = logger;
-        }
-
-        [HttpGet]
-        public ActionResult Index(string imageName)
-        {
-            string imagePath;
-
-            if (string.IsNullOrWhiteSpace(imageName))
+            if (!IsValidFormat(dateTimeFormat))
             {
-                imagePath = Path.Combine("img", "question_mark.jpg");
-            }
-            else
-            {
-                imagePath = Path.Combine("pics", imageName);
+                dateTimeFormat = GetDefaultDateTimeFormat();
             }
 
-            var combinedPath = Path.GetFullPath(
-                Path.Combine(_webRootPath, imagePath));
-
-            var webRootWithSeparator =
-                _webRootPath.TrimEnd(
-                    Path.DirectorySeparatorChar,
-                    Path.AltDirectorySeparatorChar)
-                + Path.DirectorySeparatorChar;
-
-            if (!combinedPath.StartsWith(
-                    webRootWithSeparator,
-                    StringComparison.OrdinalIgnoreCase))
-            {
-                _logger.LogWarning(
-                    "Blocked path traversal attempt for image: {ImageName}",
-                    imageName);
-
-                return BadRequest();
-            }
-
-            if (!System.IO.File.Exists(combinedPath))
-            {
-                return NotFound();
-            }
-
-            return PhysicalFile(
-                combinedPath,
-                ResolveContentType(combinedPath));
-        }
-
-        private static string ResolveContentType(string path)
-        {
-            var provider = new FileExtensionContentTypeProvider();
-
-            if (!provider.TryGetContentType(path, out string contentType))
-            {
-                contentType = "application/octet-stream";
-            }
-
-            return contentType;
+            return DateTime.Now.ToString(dateTimeFormat);
         }
     }
 }
