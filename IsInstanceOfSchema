@@ -1,2 +1,21 @@
-git config --global --unset-all credential.helper
-git config --global credential.helper manager
+[HttpGet]
+public ActionResult Index(string imageName)
+{
+    var imagePath = !string.IsNullOrWhiteSpace(imageName)
+        ? $"pics/{imageName}"
+        : "img/question_mark.jpg";
+
+    var combined = Path.GetFullPath(Path.Combine(_webRootPath, imagePath));
+    var webRoot = Path.GetFullPath(_webRootPath);
+
+    if (!combined.StartsWith(webRoot + Path.DirectorySeparatorChar,
+        StringComparison.OrdinalIgnoreCase))
+    {
+        return BadRequest();
+    }
+
+    if (!System.IO.File.Exists(combined))
+        return NotFound();
+
+    return PhysicalFile(combined, ResolveContentType(combined));
+}
