@@ -1,21 +1,79 @@
-[HttpGet]
-public ActionResult Index(string imageName)
+using System;
+using System.IO;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.StaticFiles;
+using Microsoft.Extensions.Logging;
+
+namespace AspnetCoreMvcForumApp.Controllers
 {
-    var imagePath = !string.IsNullOrWhiteSpace(imageName)
-        ? $"pics/{imageName}"
-        : "img/question_mark.jpg";
-
-    var combined = Path.GetFullPath(Path.Combine(_webRootPath, imagePath));
-    var webRoot = Path.GetFullPath(_webRootPath);
-
-    if (!combined.StartsWith(webRoot + Path.DirectorySeparatorChar,
-        StringComparison.OrdinalIgnoreCase))
+    public class AvatarController : Controller
     {
-        return BadRequest();
+        private readonly string _webRootPath;
+        private readonly ILogger<AvatarController> _logger;
+
+        public AvatarController(
+            IWebHostEnvironment env,
+            ILogger<AvatarController> logger)
+        {
+            _webRootPath = Path.GetFullPath(env.WebRootPath);
+            _logger = logger;
+        }
+
+        [HttpGet]
+        public ActionResult Index(string imageName)
+        {
+            string imagePath;
+
+            if (string.IsNullOrWhiteSpace(imageName))
+            {
+                imagePath = Path.Combine("img", "question_mark.jpg");
+            }
+            else
+            {
+                imagePath = Path.Combine("pics", imageName);
+            }
+
+            var combinedPath = Path.GetFullPath(
+                Path.Combine(_webRootPath, imagePath));
+
+            var webRootWithSeparator =
+                _webRootPath.TrimEnd(
+                    Path.DirectorySeparatorChar,
+                    Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+
+            if (!combinedPath.StartsWith(
+                    webRootWithSeparator,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                _logger.LogWarning(
+                    "Blocked path traversal attempt for image: {ImageName}",
+                    imageName);
+
+                return BadRequest();
+            }
+
+            if (!System.IO.File.Exists(combinedPath))
+            {
+                return NotFound();
+            }
+
+            return PhysicalFile(
+                combinedPath,
+                ResolveContentType(combinedPath));
+        }
+
+        private static string ResolveContentType(string path)
+        {
+            var provider = new FileExtensionContentTypeProvider();
+
+            if (!provider.TryGetContentType(path, out string contentType))
+            {
+                contentType = "application/octet-stream";
+            }
+
+            return contentType;
+        }
     }
-
-    if (!System.IO.File.Exists(combined))
-        return NotFound();
-
-    return PhysicalFile(combined, ResolveContentType(combined));
 }
