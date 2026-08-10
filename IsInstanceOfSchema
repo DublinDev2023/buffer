@@ -1,36 +1,48 @@
-using System;
-using System.Collections.Generic;
-using System.Linq;
+@model AspnetCoreMvcForumApp.Models.ResetInputModel
+@{
+}
 
-namespace AspnetCoreMvcForumApp.Services
-{
-    public class DateTimeService
-    {
-        private readonly IReadOnlyDictionary<string, string> _dateTimeFormats =
-            new Dictionary<string, string>
+<div class="container">
+    <div class="row">
+        <div class="col-md-4 mx-auto">
+            <br>
+            <h2 class="login-header justify-content-center">Reset password</h2>
+            <hr><br>
+
+            @if (Model?.IsValidPostBack == true)
             {
-                ["Year-Month-Day"] = "yy-MM-dd HH:mm:ss",
-                ["Day-Month-Year"] = "dd-MM-yy HH:mm:ss",
-                ["Month-Day-Year"] = "MM-dd-yy HH:mm:ss"
-            };
-
-        public string GetDefaultDateTimeFormat() =>
-            _dateTimeFormats["Year-Month-Day"];
-
-        public IReadOnlyDictionary<string, string> GetDateTimeFormats() =>
-            _dateTimeFormats;
-
-        public bool IsValidFormat(string dateTimeFormat) =>
-            _dateTimeFormats.Any(pair => pair.Value == dateTimeFormat);
-
-        public string GetCurrentDate(string dateTimeFormat)
-        {
-            if (!IsValidFormat(dateTimeFormat))
+                <div class="alert alert-primary" role="alert">
+                    If an account for @Model.Email exists, a password reset link will have been emailed to you.
+                </div>
+            }
+            else
             {
-                dateTimeFormat = GetDefaultDateTimeFormat();
+                <form asp-controller="Account" asp-action="Reset" method="post">
+                    <div asp-validation-summary="ModelOnly" class="text-danger"></div>
+                    <div class="form-group">
+                        <label asp-for="Email">Email</label>
+                        <input asp-for="Email"
+                               class="form-control input-lg md-3"
+                               placeholder="Enter your email"
+                               autocomplete="email"
+                               required />
+                        <span asp-validation-for="Email" class="text-danger"></span>
+                    </div>
+                    <input id="submit"
+                           type="submit"
+                           class="btn btn-secondary btn-lg btn-block"
+                           value="Submit" />
+                </form>
             }
 
-            return DateTime.Now.ToString(dateTimeFormat);
-        }
-    }
+            <hr />
+            <a asp-controller="Account"
+               asp-action="Login"
+               class="view-link">Back to Login</a>
+        </div>
+    </div>
+</div>
+
+@section Scripts {
+    <partial name="_ValidationScriptsPartial" />
 }
