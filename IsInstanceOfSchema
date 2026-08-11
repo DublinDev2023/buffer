@@ -1,48 +1,29 @@
-@model AspnetCoreMvcForumApp.Models.ResetInputModel
-@{
-}
+CREATE OR ALTER PROCEDURE dbo.ReproTransactionError
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
 
-<div class="container">
-    <div class="row">
-        <div class="col-md-4 mx-auto">
-            <br>
-            <h2 class="login-header justify-content-center">Reset password</h2>
-            <hr><br>
+    BEGIN TRY
+        -- Your C# DBWrapper has already started a transaction.
+        -- This increments @@TRANCOUNT.
+        BEGIN TRANSACTION;
 
-            @if (Model?.IsValidPostBack == true)
-            {
-                <div class="alert alert-primary" role="alert">
-                    If an account for @Model.Email exists, a password reset link will have been emailed to you.
-                </div>
-            }
-            else
-            {
-                <form asp-controller="Account" asp-action="Reset" method="post">
-                    <div asp-validation-summary="ModelOnly" class="text-danger"></div>
-                    <div class="form-group">
-                        <label asp-for="Email">Email</label>
-                        <input asp-for="Email"
-                               class="form-control input-lg md-3"
-                               placeholder="Enter your email"
-                               autocomplete="email"
-                               required />
-                        <span asp-validation-for="Email" class="text-danger"></span>
-                    </div>
-                    <input id="submit"
-                           type="submit"
-                           class="btn btn-secondary btn-lg btn-block"
-                           value="Submit" />
-                </form>
-            }
+        -- Deliberately poison the transaction
+        THROW 51000, 'Deliberate transaction failure', 1;
 
-            <hr />
-            <a asp-controller="Account"
-               asp-action="Login"
-               class="view-link">Back to Login</a>
-        </div>
-    </div>
-</div>
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        -- Deliberately swallow the original error.
+        -- DO NOT rollback.
+        -- We want to return to C# with a doomed transaction.
 
-@section Scripts {
-    <partial name="_ValidationScriptsPartial" />
-}
+        SELECT
+            ERROR_NUMBER()  AS ErrorNumber,
+            ERROR_MESSAGE() AS ErrorMessage,
+            @@TRANCOUNT     AS TranCount,
+            XACT_STATE()    AS XactState;
+    END CATCH;
+END;
+GO
