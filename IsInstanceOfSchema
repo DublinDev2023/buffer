@@ -1,4 +1,4 @@
-CREATE OR ALTER PROCEDURE [system].[Repro_DoomTransaction]
+CREATE OR ALTER PROCEDURE [system].[Repro_NoThrow]
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -6,41 +6,26 @@ BEGIN
 
     BEGIN TRY
 
-        /*
-            IMPORTANT:
-            C# must already have started a transaction.
-
-            Expected here:
-                @@TRANCOUNT = 1
-                XACT_STATE() = 1
-        */
-
-        THROW 51000, 'Deliberate failure to doom transaction', 1;
+        THROW 51000, 'Deliberate internal failure', 1;
 
     END TRY
     BEGIN CATCH
 
         /*
-            Deliberately swallow the error.
+            Swallow the original error.
 
-            DO NOT:
-                - THROW
-                - ROLLBACK
-                - COMMIT
-
-            We want to return control to C# while its
-            transaction is still active but uncommittable.
-
-            Expected:
-                @@TRANCOUNT = 1
-                XACT_STATE() = -1
+            If the current transaction has been doomed,
+            clean it up so SQL Server does not raise
+            "uncommittable transaction detected at end of batch".
         */
+        IF XACT_STATE() <> 0
+            ROLLBACK TRANSACTION;
 
-        SELECT
-            ERROR_NUMBER()  AS ErrorNumber,
-            ERROR_MESSAGE() AS ErrorMessage,
-            @@TRANCOUNT     AS TranCount,
-            XACT_STATE()    AS XactState;
+        /*
+            Do NOT THROW.
+            Return normally to C#.
+        */
+        RETURN 0;
 
     END CATCH;
 END;
