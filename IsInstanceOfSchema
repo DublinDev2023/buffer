@@ -1,29 +1,26 @@
-CREATE OR ALTER PROCEDURE dbo.ReproTransactionError
+CREATE OR ALTER PROCEDURE dbo.Repro_DoomTransaction
 AS
 BEGIN
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
 
     BEGIN TRY
-        -- Your C# DBWrapper has already started a transaction.
-        -- This increments @@TRANCOUNT.
+        -- Assumes C# has already started a transaction.
         BEGIN TRANSACTION;
 
-        -- Deliberately poison the transaction
-        THROW 51000, 'Deliberate transaction failure', 1;
-
-        COMMIT TRANSACTION;
+        -- Deliberately cause an error.
+        -- THROW + XACT_ABORT makes the transaction uncommittable.
+        THROW 51000, 'Intentional internal error', 1;
     END TRY
     BEGIN CATCH
-        -- Deliberately swallow the original error.
-        -- DO NOT rollback.
-        -- We want to return to C# with a doomed transaction.
+        -- IMPORTANT:
+        -- Swallow the error.
+        -- Do NOT THROW.
+        -- Do NOT ROLLBACK.
 
-        SELECT
-            ERROR_NUMBER()  AS ErrorNumber,
-            ERROR_MESSAGE() AS ErrorMessage,
-            @@TRANCOUNT     AS TranCount,
-            XACT_STATE()    AS XactState;
+        -- Transaction is intentionally returned to C# poisoned.
+        DECLARE @state int = XACT_STATE();
+        DECLARE @count int = @@TRANCOUNT;
     END CATCH;
 END;
 GO
