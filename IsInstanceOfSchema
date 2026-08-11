@@ -1,26 +1,47 @@
-CREATE OR ALTER PROCEDURE dbo.Repro_DoomTransaction
+CREATE OR ALTER PROCEDURE [system].[Repro_DoomTransaction]
 AS
 BEGIN
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
 
     BEGIN TRY
-        -- Assumes C# has already started a transaction.
-        BEGIN TRANSACTION;
 
-        -- Deliberately cause an error.
-        -- THROW + XACT_ABORT makes the transaction uncommittable.
-        THROW 51000, 'Intentional internal error', 1;
+        /*
+            IMPORTANT:
+            C# must already have started a transaction.
+
+            Expected here:
+                @@TRANCOUNT = 1
+                XACT_STATE() = 1
+        */
+
+        THROW 51000, 'Deliberate failure to doom transaction', 1;
+
     END TRY
     BEGIN CATCH
-        -- IMPORTANT:
-        -- Swallow the error.
-        -- Do NOT THROW.
-        -- Do NOT ROLLBACK.
 
-        -- Transaction is intentionally returned to C# poisoned.
-        DECLARE @state int = XACT_STATE();
-        DECLARE @count int = @@TRANCOUNT;
+        /*
+            Deliberately swallow the error.
+
+            DO NOT:
+                - THROW
+                - ROLLBACK
+                - COMMIT
+
+            We want to return control to C# while its
+            transaction is still active but uncommittable.
+
+            Expected:
+                @@TRANCOUNT = 1
+                XACT_STATE() = -1
+        */
+
+        SELECT
+            ERROR_NUMBER()  AS ErrorNumber,
+            ERROR_MESSAGE() AS ErrorMessage,
+            @@TRANCOUNT     AS TranCount,
+            XACT_STATE()    AS XactState;
+
     END CATCH;
 END;
 GO
