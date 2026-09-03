@@ -1,32 +1,5 @@
-CREATE OR ALTER PROCEDURE [system].[Repro_NoThrow]
-AS
-BEGIN
-    SET NOCOUNT ON;
-    SET XACT_ABORT ON;
-
-    BEGIN TRY
-
-        THROW 51000, 'Deliberate internal failure', 1;
-
-    END TRY
-    BEGIN CATCH
-
-        /*
-            Swallow the original error.
-
-            If the current transaction has been doomed,
-            clean it up so SQL Server does not raise
-            "uncommittable transaction detected at end of batch".
-        */
-        IF XACT_STATE() <> 0
-            ROLLBACK TRANSACTION;
-
-        /*
-            Do NOT THROW.
-            Return normally to C#.
-        */
-        RETURN 0;
-
-    END CATCH;
-END;
-GO
+SELECT
+    HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE')
+        AS HasViewServerState,
+    HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER PERFORMANCE STATE')
+        AS HasViewServerPerformanceState;
