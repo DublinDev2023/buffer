@@ -382,3 +382,12 @@ ORDER BY Id DESC;
 /* 5. Did catcher itself actually execute? */
 SELECT *
 FROM Trans.Performance.BlockingMonitorState;
+
++++
+
+EXEC System.Performance.CaptureBlocking
+    @DatabaseNames = N'Trans,SMS,Static',
+    @MinWaitMs = 50,
+    @MinCaptureIntervalSeconds = 0;
+
+
