@@ -1,37 +1,45 @@
 /*
-    Performance blocking monitor for SQL Server
+    SQL Server Blocking Monitor - Cross-database deployment
 
-    Creates/updates:
+    Layout
+    ------
+    Trans database:
       - Performance.BlockingLog
       - Performance.BlockingMonitorState
+
+    System database:
       - Performance.CaptureBlocking
 
-    Defaults:
-      @DatabaseNames             = N'Trans,SMS,Static'
-      @MinWaitMs                 = 50
-      @MinCaptureIntervalSeconds = 5
+    Default monitored RESOURCE databases:
+      - Trans
+      - SMS
+      - Static
 
-    Notes:
-      - Database filtering is based on the ACTUAL lock resource database
-        (sys.dm_tran_locks.resource_database_id), not merely the database
-        containing the stored procedure.
-      - Procedure execution context is captured separately, so a procedure
-        in System can be shown while the blocked table is in Trans/SMS/Static.
-      - Pass @DatabaseNames = NULL to include all databases visible to the login.
-      - Pass a comma-separated list to override the default scope, e.g.
-        N'Trans,SMS,Static,AnotherDb'.
-      - Unknown database names in the list are ignored.
-      - The procedure self-throttles. It is therefore suitable for piggyback
-        calls from another procedure that may execute more frequently.
+    Important:
+      - The stored procedure lives in System.
+      - Monitoring data/state live in Trans.
+      - System is NOT a monitored resource database by default, because it is
+        expected mainly to contain stored procedures.
+      - Procedure execution context is still captured, so procedures from
+        System can be identified while the actual blocked object is in
+        Trans/SMS/Static.
+      - @DatabaseNames can override the default monitored resource databases
+        with a comma-separated list.
+      - @DatabaseNames = NULL means all visible resource databases.
 */
 
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
 GO
 
+
 /* ============================================================
-   1. Schema
+   PART 1 - TRANS DATABASE
+   Tables + table permissions
    ============================================================ */
+USE [Trans];
+GO
+
 IF NOT EXISTS
 (
     SELECT 1
@@ -43,9 +51,10 @@ BEGIN
 END;
 GO
 
-/* ============================================================
-   2. Blocking log table
-   ============================================================ */
+
+/* ------------------------------------------------------------
+   Blocking log
+   ------------------------------------------------------------ */
 IF OBJECT_ID(N'Performance.BlockingLog', N'U') IS NULL
 BEGIN
     CREATE TABLE Performance.BlockingLog
@@ -84,14 +93,14 @@ BEGIN
         WaitTimeMs               int NULL,
         WaitResource             nvarchar(256) NULL,
 
-        -- SQL context. Deliberately truncated.
+        -- SQL context, deliberately truncated.
         BlockedStatement         nvarchar(2000) NULL,
         BlockingStatement        nvarchar(2000) NULL
     );
 END;
 GO
 
-/* Upgrade an older version of the table if it already exists. */
+/* Upgrade older versions if already deployed. */
 IF COL_LENGTH(N'Performance.BlockingLog', N'ProcedureDatabaseName') IS NULL
     ALTER TABLE Performance.BlockingLog ADD ProcedureDatabaseName sysname NULL;
 GO
@@ -143,9 +152,10 @@ BEGIN
 END;
 GO
 
-/* ============================================================
-   3. Small state table used only for self-throttling
-   ============================================================ */
+
+/* ------------------------------------------------------------
+   Single-row monitor state table for self-throttling
+   ------------------------------------------------------------ */
 IF OBJECT_ID(N'Performance.BlockingMonitorState', N'U') IS NULL
 BEGIN
     CREATE TABLE Performance.BlockingMonitorState
@@ -169,9 +179,47 @@ BEGIN
 END;
 GO
 
+
+/* ------------------------------------------------------------
+   Table permission: Application_User
+   ------------------------------------------------------------ */
+IF DATABASE_PRINCIPAL_ID(N'Application_User') IS NOT NULL
+BEGIN
+    GRANT SELECT ON OBJECT::Performance.BlockingLog
+        TO Application_User;
+END;
+GO
+
+/* ------------------------------------------------------------
+   Table permission: Application_Processes
+   ------------------------------------------------------------ */
+IF DATABASE_PRINCIPAL_ID(N'Application_Processes') IS NOT NULL
+BEGIN
+    GRANT SELECT ON OBJECT::Performance.BlockingLog
+        TO Application_Processes;
+END;
+GO
+
+
 /* ============================================================
-   4. Capture procedure
+   PART 2 - SYSTEM DATABASE
+   Stored procedure + execute permissions
    ============================================================ */
+USE [System];
+GO
+
+IF NOT EXISTS
+(
+    SELECT 1
+    FROM sys.schemas
+    WHERE name = N'Performance'
+)
+BEGIN
+    EXEC(N'CREATE SCHEMA Performance AUTHORIZATION dbo;');
+END;
+GO
+
+
 CREATE OR ALTER PROCEDURE Performance.CaptureBlocking
     @DatabaseNames nvarchar(4000) = N'Trans,SMS,Static',
     @MinWaitMs int = 50,
@@ -193,8 +241,8 @@ BEGIN
 
     /*
         Prevent concurrent piggyback callers from all running the monitor.
-        Lock timeout 0 means monitoring will NEVER wait for another monitor
-        invocation; it simply returns.
+        Lock timeout 0 means this diagnostic procedure never waits for
+        another monitor invocation.
     */
     EXEC @AppLockResult = sys.sp_getapplock
         @Resource = N'Performance.CaptureBlocking',
@@ -208,7 +256,7 @@ BEGIN
     BEGIN TRY
 
         SELECT @LastCaptureAt = LastCaptureAt
-        FROM Performance.BlockingMonitorState
+        FROM [Trans].Performance.BlockingMonitorState
         WHERE MonitorName = N'Default';
 
         IF @MinCaptureIntervalSeconds > 0
@@ -223,15 +271,16 @@ BEGIN
         END;
 
         /*
-            Update the timestamp even when no blocking is found.
-            This is what makes the self-throttle effective during quiet periods.
+            Update timestamp even if this capture finds no blocking.
+            This keeps piggyback calls properly throttled during quiet periods.
         */
-        UPDATE Performance.BlockingMonitorState
+        UPDATE [Trans].Performance.BlockingMonitorState
         SET LastCaptureAt = @Now
         WHERE MonitorName = N'Default';
 
+
         /* ----------------------------------------------------
-           Parse requested resource-database scope.
+           Parse monitored resource-database scope.
            NULL means all databases.
            ---------------------------------------------------- */
         DECLARE @Scope TABLE
@@ -255,8 +304,9 @@ BEGIN
                 ON requested.DatabaseName = d.name;
         END;
 
+
         /* ----------------------------------------------------
-           Stage current blocked requests and their WAITING lock.
+           Stage blocked requests + the actual WAITING lock.
            Filtering is based on resource_database_id.
            ---------------------------------------------------- */
         CREATE TABLE #Capture
@@ -392,11 +442,6 @@ BEGIN
         LEFT JOIN sys.dm_exec_connections AS blocker_c
             ON blocker_c.session_id = r.blocking_session_id
 
-        /*
-            A blocked request normally has a waiting lock row here.
-            Joining to request_status = WAIT gives us the actual lock resource
-            and, crucially, resource_database_id.
-        */
         INNER JOIN sys.dm_tran_locks AS l
             ON l.request_session_id = r.session_id
            AND l.request_status = N'WAIT'
@@ -423,13 +468,10 @@ BEGIN
                 )
             );
 
-        /* ----------------------------------------------------
-           Resolve lock resource -> schema/object in each
-           resource database.
 
-           Most queue contention is expected to be KEY/PAGE/RID/
-           HOBT/OBJECT. Other resource types remain logged with
-           ResourceType/Description/WaitResource as fallback.
+        /* ----------------------------------------------------
+           Resolve lock resource -> schema/object in the actual
+           resource database.
            ---------------------------------------------------- */
         DECLARE
             @ResourceDbId int,
@@ -449,10 +491,6 @@ BEGIN
 
         WHILE @@FETCH_STATUS = 0
         BEGIN
-            /*
-                QUOTENAME is used for the database identifier and the name
-                originates from sys.databases, not directly from user input.
-            */
             SET @Sql = N'
                 UPDATE c
                 SET
@@ -496,9 +534,8 @@ BEGIN
             END TRY
             BEGIN CATCH
                 /*
-                    Object-name resolution is best-effort. Lack of metadata
-                    permission in one resource database must not break the
-                    caller that is piggybacking this monitor.
+                    Best-effort object-name resolution. Metadata visibility
+                    problems in one resource DB must not break the caller.
                 */
             END CATCH;
 
@@ -509,10 +546,11 @@ BEGIN
         CLOSE ResourceDbCursor;
         DEALLOCATE ResourceDbCursor;
 
+
         /* ----------------------------------------------------
-           Persist snapshot.
+           Persist into TRANS database.
            ---------------------------------------------------- */
-        INSERT INTO Performance.BlockingLog
+        INSERT INTO [Trans].Performance.BlockingLog
         (
             CapturedAt,
 
@@ -570,6 +608,7 @@ BEGIN
             BlockingStatement
         FROM #Capture;
 
+
         EXEC sys.sp_releaseapplock
             @Resource = N'Performance.CaptureBlocking',
             @LockOwner = N'Session';
@@ -577,10 +616,6 @@ BEGIN
     END TRY
     BEGIN CATCH
 
-        /*
-            Monitoring should not leave its application lock behind if an
-            unexpected error occurs.
-        */
         EXEC sys.sp_releaseapplock
             @Resource = N'Performance.CaptureBlocking',
             @LockOwner = N'Session';
@@ -590,10 +625,37 @@ BEGIN
 END;
 GO
 
+
+/* ------------------------------------------------------------
+   Procedure execute permission: Application_User
+   ------------------------------------------------------------ */
+IF DATABASE_PRINCIPAL_ID(N'Application_User') IS NOT NULL
+BEGIN
+    GRANT EXECUTE ON OBJECT::Performance.CaptureBlocking
+        TO Application_User;
+END;
+GO
+
+/* ------------------------------------------------------------
+   Procedure execute permission: Application_Processes
+   ------------------------------------------------------------ */
+IF DATABASE_PRINCIPAL_ID(N'Application_Processes') IS NOT NULL
+BEGIN
+    GRANT EXECUTE ON OBJECT::Performance.CaptureBlocking
+        TO Application_Processes;
+END;
+GO
+
+
 /* ============================================================
-   5. Verification
+   VERIFICATION
    ============================================================ */
+
+USE [Trans];
+GO
+
 SELECT
+    DB_NAME() AS DatabaseName,
     OBJECT_SCHEMA_NAME(object_id) AS SchemaName,
     name AS ObjectName,
     type_desc AS ObjectType
@@ -601,86 +663,62 @@ FROM sys.objects
 WHERE object_id IN
 (
     OBJECT_ID(N'Performance.BlockingLog'),
-    OBJECT_ID(N'Performance.BlockingMonitorState'),
-    OBJECT_ID(N'Performance.CaptureBlocking')
+    OBJECT_ID(N'Performance.BlockingMonitorState')
 )
-ORDER BY ObjectType, ObjectName;
+ORDER BY ObjectName;
 GO
 
-
-/* ============================================================
-   6. Permissions
-   ============================================================ */
-
-IF DATABASE_PRINCIPAL_ID(N'Application_User') IS NOT NULL
-BEGIN
-    GRANT SELECT ON OBJECT::Performance.BlockingLog
-        TO Application_User;
-
-    GRANT EXECUTE ON OBJECT::Performance.CaptureBlocking
-        TO Application_User;
-END;
+USE [System];
 GO
 
-IF DATABASE_PRINCIPAL_ID(N'Application_Processes') IS NOT NULL
-BEGIN
-    GRANT SELECT ON OBJECT::Performance.BlockingLog
-        TO Application_Processes;
-
-    GRANT EXECUTE ON OBJECT::Performance.CaptureBlocking
-        TO Application_Processes;
-END;
+SELECT
+    DB_NAME() AS DatabaseName,
+    OBJECT_SCHEMA_NAME(object_id) AS SchemaName,
+    name AS ObjectName,
+    type_desc AS ObjectType
+FROM sys.objects
+WHERE object_id = OBJECT_ID(N'Performance.CaptureBlocking');
 GO
+
 
 /* ============================================================
    SAMPLE CALLS
    ============================================================
 
--- Normal piggyback call.
--- Scope: Trans, SMS, Static
--- Minimum observed lock wait: 50 ms
--- Maximum actual capture rate: once every 5 seconds
-EXEC Performance.CaptureBlocking;
+-- Normal piggyback call from System:
+EXEC System.Performance.CaptureBlocking;
 
 
--- Same defaults, written explicitly:
-EXEC Performance.CaptureBlocking
+-- Explicit defaults:
+EXEC System.Performance.CaptureBlocking
     @DatabaseNames = N'Trans,SMS,Static',
     @MinWaitMs = 50,
     @MinCaptureIntervalSeconds = 5;
 
 
--- Override scope and add another data database:
-EXEC Performance.CaptureBlocking
+-- Add another monitored DATA database:
+EXEC System.Performance.CaptureBlocking
     @DatabaseNames = N'Trans,SMS,Static,AnotherDb';
 
 
--- Include System as a RESOURCE database as well:
--- (Normally unnecessary if System only stores procedures.)
-EXEC Performance.CaptureBlocking
+-- Include System as an actual RESOURCE database too:
+EXEC System.Performance.CaptureBlocking
     @DatabaseNames = N'System,Trans,SMS,Static';
 
 
--- Monitor every visible resource database:
-EXEC Performance.CaptureBlocking
+-- All visible resource databases:
+EXEC System.Performance.CaptureBlocking
     @DatabaseNames = NULL;
 
 
--- More aggressive short diagnostic run:
-EXEC Performance.CaptureBlocking
-    @DatabaseNames = N'Trans,SMS,Static',
-    @MinWaitMs = 20,
-    @MinCaptureIntervalSeconds = 2;
-
-
--- Review newest captures:
+-- Review captured data (stored in Trans):
 SELECT TOP (200)
     *
-FROM Performance.BlockingLog
+FROM Trans.Performance.BlockingLog
 ORDER BY CapturedAt DESC, Id DESC;
 
 
--- Useful summary:
+-- Summary by actual blocked object and procedure:
 SELECT
     ResourceDatabaseName,
     ResourceSchemaName,
@@ -691,7 +729,7 @@ SELECT
     COUNT(*) AS BlockingSamples,
     MAX(WaitTimeMs) AS MaxObservedWaitMs,
     AVG(CONVERT(bigint, WaitTimeMs)) AS AvgObservedWaitMs
-FROM Performance.BlockingLog
+FROM Trans.Performance.BlockingLog
 GROUP BY
     ResourceDatabaseName,
     ResourceSchemaName,
