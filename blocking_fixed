@@ -391,3 +391,17 @@ EXEC System.Performance.CaptureBlocking
     @MinCaptureIntervalSeconds = 0;
 
 
+
+USE [master];
+GO
+
+GRANT VIEW SERVER PERFORMANCE STATE
+TO [Application_User];
+GO
+
+and/or for the actual login used by the service:
+
+GRANT VIEW SERVER PERFORMANCE STATE
+TO [Application_Processes];
+GO
+
