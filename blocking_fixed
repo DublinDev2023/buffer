@@ -318,3 +318,67 @@ BEGIN
     END CATCH;
 END;
 GO
+
+
+
++++
+
+/* 1. SQL Server definitely sees the blocking? */
+SELECT
+    'RAW BLOCKING' AS Test,
+    r.session_id,
+    r.blocking_session_id,
+    r.wait_type,
+    r.wait_time,
+    r.wait_resource,
+    r.database_id,
+    DB_NAME(r.database_id) AS RequestDatabase
+FROM sys.dm_exec_requests AS r
+WHERE r.blocking_session_id > 0
+  AND r.wait_type LIKE N'LCK_M_%';
+
+
+/* 2. Does our DB parser understand the wait_resource? */
+SELECT
+    'PARSED' AS Test,
+    r.session_id,
+    r.wait_resource,
+
+    TRY_CONVERT
+    (
+        int,
+        SUBSTRING
+        (
+            r.wait_resource,
+            CHARINDEX(':', r.wait_resource) + 1,
+            CHARINDEX(
+                ':',
+                r.wait_resource,
+                CHARINDEX(':', r.wait_resource) + 1
+            )
+            - CHARINDEX(':', r.wait_resource) - 1
+        )
+    ) AS ParsedDatabaseId
+
+FROM sys.dm_exec_requests AS r
+WHERE r.blocking_session_id > 0
+  AND r.wait_type LIKE N'LCK_M_%';
+
+
+/* 3. Bypass throttling and run catcher manually */
+EXEC System.Performance.CaptureBlocking
+    @DatabaseNames = NULL,
+    @MinWaitMs = 0,
+    @MinCaptureIntervalSeconds = 0;
+
+
+/* 4. Did anything get written? */
+SELECT TOP (20)
+    *
+FROM Trans.Performance.BlockingLog
+ORDER BY Id DESC;
+
+
+/* 5. Did catcher itself actually execute? */
+SELECT *
+FROM Trans.Performance.BlockingMonitorState;
