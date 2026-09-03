@@ -181,21 +181,25 @@ GO
 
 
 /* ------------------------------------------------------------
-   Table permission: Application_User
+   Trans permissions required by the cross-database procedure
+   plus SELECT access for reviewing captured log rows.
    ------------------------------------------------------------ */
 IF DATABASE_PRINCIPAL_ID(N'Application_User') IS NOT NULL
 BEGIN
-    GRANT SELECT ON OBJECT::Performance.BlockingLog
+    GRANT SELECT, INSERT ON OBJECT::Performance.BlockingLog
+        TO Application_User;
+
+    GRANT SELECT, UPDATE ON OBJECT::Performance.BlockingMonitorState
         TO Application_User;
 END;
 GO
 
-/* ------------------------------------------------------------
-   Table permission: Application_Processes
-   ------------------------------------------------------------ */
 IF DATABASE_PRINCIPAL_ID(N'Application_Processes') IS NOT NULL
 BEGIN
-    GRANT SELECT ON OBJECT::Performance.BlockingLog
+    GRANT SELECT, INSERT ON OBJECT::Performance.BlockingLog
+        TO Application_Processes;
+
+    GRANT SELECT, UPDATE ON OBJECT::Performance.BlockingMonitorState
         TO Application_Processes;
 END;
 GO
