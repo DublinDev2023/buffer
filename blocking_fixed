@@ -1,0 +1,320 @@
+USE [System];
+GO
+
+ALTER PROCEDURE Performance.CaptureBlocking
+    @DatabaseNames nvarchar(4000) = N'Trans,SMS,Static',
+    @MinWaitMs int = 50,
+    @MinCaptureIntervalSeconds int = 5
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    IF @MinWaitMs < 0 SET @MinWaitMs = 0;
+    IF @MinCaptureIntervalSeconds < 0 SET @MinCaptureIntervalSeconds = 0;
+
+    DECLARE
+        @Now datetime2(3) = SYSUTCDATETIME(),
+        @LastCaptureAt datetime2(3),
+        @AppLockResult int;
+
+    EXEC @AppLockResult = sys.sp_getapplock
+        @Resource = N'Performance.CaptureBlocking',
+        @LockMode = N'Exclusive',
+        @LockOwner = N'Session',
+        @LockTimeout = 0;
+
+    IF @AppLockResult < 0 RETURN;
+
+    BEGIN TRY
+        SELECT @LastCaptureAt = LastCaptureAt
+        FROM [Trans].Performance.BlockingMonitorState
+        WHERE MonitorName = N'Default';
+
+        IF @MinCaptureIntervalSeconds > 0
+           AND @LastCaptureAt IS NOT NULL
+           AND DATEDIFF_BIG(MILLISECOND, @LastCaptureAt, @Now)
+               < CONVERT(bigint, @MinCaptureIntervalSeconds) * 1000
+        BEGIN
+            EXEC sys.sp_releaseapplock
+                @Resource = N'Performance.CaptureBlocking',
+                @LockOwner = N'Session';
+            RETURN;
+        END;
+
+        UPDATE [Trans].Performance.BlockingMonitorState
+        SET LastCaptureAt = @Now
+        WHERE MonitorName = N'Default';
+
+        DECLARE @Scope TABLE
+        (
+            DatabaseId int NOT NULL PRIMARY KEY,
+            DatabaseName sysname NOT NULL
+        );
+
+        IF @DatabaseNames IS NOT NULL
+        BEGIN
+            INSERT INTO @Scope (DatabaseId, DatabaseName)
+            SELECT d.database_id, d.name
+            FROM sys.databases AS d
+            JOIN
+            (
+                SELECT DISTINCT LTRIM(RTRIM(value)) AS DatabaseName
+                FROM STRING_SPLIT(@DatabaseNames, N',')
+                WHERE LTRIM(RTRIM(value)) <> N''
+            ) x ON x.DatabaseName = d.name;
+        END;
+
+        CREATE TABLE #Capture
+        (
+            CaptureRowId bigint IDENTITY(1,1) PRIMARY KEY,
+            CapturedAt datetime2(3) NOT NULL,
+            ProcedureDatabaseName sysname NULL,
+            ProcedureSchemaName sysname NULL,
+            ProcedureName sysname NULL,
+            ResourceDatabaseId int NULL,
+            ResourceDatabaseName sysname NULL,
+            ResourceSchemaName sysname NULL,
+            ResourceObjectName sysname NULL,
+            ResourceType nvarchar(60) NULL,
+            ResourceDescription nvarchar(256) NULL,
+            ResourceAssociatedEntityId bigint NULL,
+            ParsedObjectId int NULL,
+            BlockedSessionId smallint NOT NULL,
+            BlockedHostName nvarchar(128) NULL,
+            BlockedProgramName nvarchar(128) NULL,
+            BlockingSessionId smallint NOT NULL,
+            BlockingHostName nvarchar(128) NULL,
+            BlockingProgramName nvarchar(128) NULL,
+            WaitType nvarchar(60) NULL,
+            WaitTimeMs int NULL,
+            WaitResource nvarchar(256) NULL,
+            BlockedStatement nvarchar(2000) NULL,
+            BlockingStatement nvarchar(2000) NULL
+        );
+
+        /*
+          IMPORTANT FIX:
+          Blocking existence is determined ONLY by dm_exec_requests.
+          dm_tran_locks below is optional enrichment.
+        */
+        ;WITH BlockedRequests AS
+        (
+            SELECT
+                r.*,
+                TRY_CONVERT(int,
+                    CASE WHEN CHARINDEX(N':', r.wait_resource) > 0
+                    THEN SUBSTRING(
+                        r.wait_resource,
+                        CHARINDEX(N':', r.wait_resource) + 1,
+                        CASE WHEN CHARINDEX(N':', r.wait_resource,
+                             CHARINDEX(N':', r.wait_resource) + 1) > 0
+                        THEN CHARINDEX(N':', r.wait_resource,
+                             CHARINDEX(N':', r.wait_resource) + 1)
+                             - CHARINDEX(N':', r.wait_resource) - 1
+                        ELSE LEN(r.wait_resource) END)
+                    END) AS ParsedDatabaseId,
+
+                TRY_CONVERT(int,
+                    CASE WHEN r.wait_resource LIKE N'OBJECT:%'
+                    THEN PARSENAME(
+                        REPLACE(
+                            SUBSTRING(r.wait_resource,
+                                CHARINDEX(N':', r.wait_resource) + 1, 4000),
+                            N':', N'.'),
+                        2)
+                    END) AS ParsedObjectId
+            FROM sys.dm_exec_requests r
+            WHERE r.blocking_session_id > 0
+              AND r.wait_type LIKE N'LCK_M_%'
+              AND r.wait_time >= @MinWaitMs
+        )
+        INSERT INTO #Capture
+        (
+            CapturedAt,
+            ProcedureDatabaseName, ProcedureSchemaName, ProcedureName,
+            ResourceDatabaseId, ResourceDatabaseName,
+            ResourceType, ResourceDescription,
+            ResourceAssociatedEntityId, ParsedObjectId,
+            BlockedSessionId, BlockedHostName, BlockedProgramName,
+            BlockingSessionId, BlockingHostName, BlockingProgramName,
+            WaitType, WaitTimeMs, WaitResource,
+            BlockedStatement, BlockingStatement
+        )
+        SELECT
+            @Now,
+            DB_NAME(blocked_sql.dbid),
+            CASE WHEN blocked_sql.objectid IS NOT NULL
+                       AND blocked_sql.objectid <> 0
+                       AND blocked_sql.dbid IS NOT NULL
+                 THEN OBJECT_SCHEMA_NAME(blocked_sql.objectid, blocked_sql.dbid) END,
+            CASE WHEN blocked_sql.objectid IS NOT NULL
+                       AND blocked_sql.objectid <> 0
+                       AND blocked_sql.dbid IS NOT NULL
+                 THEN OBJECT_NAME(blocked_sql.objectid, blocked_sql.dbid) END,
+
+            COALESCE(br.ParsedDatabaseId, li.resource_database_id),
+            DB_NAME(COALESCE(br.ParsedDatabaseId, li.resource_database_id)),
+            COALESCE(li.resource_type,
+                CASE WHEN CHARINDEX(N':', br.wait_resource) > 0
+                     THEN LEFT(br.wait_resource, CHARINDEX(N':', br.wait_resource)-1)
+                END),
+            LEFT(li.resource_description, 256),
+            li.resource_associated_entity_id,
+            br.ParsedObjectId,
+
+            br.session_id, bs.host_name, bs.program_name,
+            br.blocking_session_id, bls.host_name, bls.program_name,
+            br.wait_type, br.wait_time, LEFT(br.wait_resource, 256),
+
+            LEFT(
+                CASE WHEN blocked_sql.text IS NULL THEN NULL
+                ELSE SUBSTRING(
+                    blocked_sql.text,
+                    (br.statement_start_offset / 2) + 1,
+                    CASE WHEN br.statement_end_offset = -1
+                         THEN ((DATALENGTH(blocked_sql.text)
+                                - br.statement_start_offset) / 2) + 1
+                         ELSE ((br.statement_end_offset
+                                - br.statement_start_offset) / 2) + 1
+                    END)
+                END, 2000),
+
+            LEFT(blocker_sql.text, 2000)
+
+        FROM BlockedRequests br
+        JOIN sys.dm_exec_sessions bs
+          ON bs.session_id = br.session_id
+        LEFT JOIN sys.dm_exec_sessions bls
+          ON bls.session_id = br.blocking_session_id
+        LEFT JOIN sys.dm_exec_requests blr
+          ON blr.session_id = br.blocking_session_id
+        LEFT JOIN sys.dm_exec_connections blc
+          ON blc.session_id = br.blocking_session_id
+        OUTER APPLY sys.dm_exec_sql_text(br.sql_handle) blocked_sql
+        OUTER APPLY sys.dm_exec_sql_text(
+            COALESCE(blr.sql_handle, blc.most_recent_sql_handle)) blocker_sql
+
+        OUTER APPLY
+        (
+            SELECT TOP (1)
+                l.resource_database_id,
+                l.resource_type,
+                l.resource_description,
+                l.resource_associated_entity_id
+            FROM sys.dm_tran_locks l
+            WHERE l.request_session_id = br.session_id
+              AND l.request_status = N'WAIT'
+            ORDER BY
+                CASE WHEN l.resource_database_id = br.ParsedDatabaseId THEN 0 ELSE 1 END,
+                CASE l.resource_type
+                    WHEN N'OBJECT' THEN 0
+                    WHEN N'KEY' THEN 1
+                    WHEN N'PAGE' THEN 2
+                    WHEN N'RID' THEN 3
+                    WHEN N'HOBT' THEN 4
+                    ELSE 5
+                END
+        ) li
+
+        WHERE @DatabaseNames IS NULL
+           OR EXISTS
+              (
+                  SELECT 1
+                  FROM @Scope s
+                  WHERE s.DatabaseId =
+                        COALESCE(br.ParsedDatabaseId, li.resource_database_id)
+              );
+
+        DECLARE
+            @ResourceDbId int,
+            @ResourceDbName sysname,
+            @Sql nvarchar(max);
+
+        DECLARE ResourceDbCursor CURSOR LOCAL FAST_FORWARD FOR
+            SELECT DISTINCT ResourceDatabaseId, ResourceDatabaseName
+            FROM #Capture
+            WHERE ResourceDatabaseId IS NOT NULL
+              AND ResourceDatabaseName IS NOT NULL;
+
+        OPEN ResourceDbCursor;
+        FETCH NEXT FROM ResourceDbCursor INTO @ResourceDbId, @ResourceDbName;
+
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            SET @Sql = N'
+                UPDATE c
+                SET ResourceSchemaName = s.name,
+                    ResourceObjectName = o.name
+                FROM #Capture c
+                JOIN ' + QUOTENAME(@ResourceDbName) + N'.sys.objects o
+                  ON o.object_id = c.ParsedObjectId
+                JOIN ' + QUOTENAME(@ResourceDbName) + N'.sys.schemas s
+                  ON s.schema_id = o.schema_id
+                WHERE c.ResourceDatabaseId = @DbId
+                  AND c.ParsedObjectId IS NOT NULL
+                  AND c.ResourceObjectName IS NULL;
+
+                UPDATE c
+                SET ResourceSchemaName = s.name,
+                    ResourceObjectName = o.name
+                FROM #Capture c
+                JOIN ' + QUOTENAME(@ResourceDbName) + N'.sys.partitions p
+                  ON p.hobt_id = c.ResourceAssociatedEntityId
+                JOIN ' + QUOTENAME(@ResourceDbName) + N'.sys.objects o
+                  ON o.object_id = p.object_id
+                JOIN ' + QUOTENAME(@ResourceDbName) + N'.sys.schemas s
+                  ON s.schema_id = o.schema_id
+                WHERE c.ResourceDatabaseId = @DbId
+                  AND c.ResourceObjectName IS NULL
+                  AND c.ResourceAssociatedEntityId IS NOT NULL
+                  AND c.ResourceType IN
+                      (N''KEY'', N''PAGE'', N''RID'', N''HOBT'');';
+
+            BEGIN TRY
+                EXEC sys.sp_executesql
+                    @Sql, N'@DbId int', @DbId = @ResourceDbId;
+            END TRY
+            BEGIN CATCH
+                -- Enrichment failure must never discard blocking data.
+            END CATCH;
+
+            FETCH NEXT FROM ResourceDbCursor INTO @ResourceDbId, @ResourceDbName;
+        END;
+
+        CLOSE ResourceDbCursor;
+        DEALLOCATE ResourceDbCursor;
+
+        INSERT INTO [Trans].Performance.BlockingLog
+        (
+            CapturedAt,
+            ProcedureDatabaseName, ProcedureSchemaName, ProcedureName,
+            ResourceDatabaseName, ResourceSchemaName, ResourceObjectName,
+            ResourceType, ResourceDescription,
+            BlockedSessionId, BlockedHostName, BlockedProgramName,
+            BlockingSessionId, BlockingHostName, BlockingProgramName,
+            WaitType, WaitTimeMs, WaitResource,
+            BlockedStatement, BlockingStatement
+        )
+        SELECT
+            CapturedAt,
+            ProcedureDatabaseName, ProcedureSchemaName, ProcedureName,
+            ResourceDatabaseName, ResourceSchemaName, ResourceObjectName,
+            ResourceType, ResourceDescription,
+            BlockedSessionId, BlockedHostName, BlockedProgramName,
+            BlockingSessionId, BlockingHostName, BlockingProgramName,
+            WaitType, WaitTimeMs, WaitResource,
+            BlockedStatement, BlockingStatement
+        FROM #Capture;
+
+        EXEC sys.sp_releaseapplock
+            @Resource = N'Performance.CaptureBlocking',
+            @LockOwner = N'Session';
+    END TRY
+    BEGIN CATCH
+        EXEC sys.sp_releaseapplock
+            @Resource = N'Performance.CaptureBlocking',
+            @LockOwner = N'Session';
+        THROW;
+    END CATCH;
+END;
+GO
