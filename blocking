@@ -607,6 +607,31 @@ WHERE object_id IN
 ORDER BY ObjectType, ObjectName;
 GO
 
+
+/* ============================================================
+   6. Permissions
+   ============================================================ */
+
+IF DATABASE_PRINCIPAL_ID(N'Application_User') IS NOT NULL
+BEGIN
+    GRANT SELECT ON OBJECT::Performance.BlockingLog
+        TO Application_User;
+
+    GRANT EXECUTE ON OBJECT::Performance.CaptureBlocking
+        TO Application_User;
+END;
+GO
+
+IF DATABASE_PRINCIPAL_ID(N'Application_Processes') IS NOT NULL
+BEGIN
+    GRANT SELECT ON OBJECT::Performance.BlockingLog
+        TO Application_Processes;
+
+    GRANT EXECUTE ON OBJECT::Performance.CaptureBlocking
+        TO Application_Processes;
+END;
+GO
+
 /* ============================================================
    SAMPLE CALLS
    ============================================================
