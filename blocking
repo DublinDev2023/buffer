@@ -744,3 +744,19 @@ GROUP BY
 ORDER BY MaxObservedWaitMs DESC, BlockingSamples DESC;
 
 */
+
+
+
+USE [Trans];
+GO
+
+BEGIN TRANSACTION;
+
+SELECT TOP (1) *
+FROM dbo.TransQ WITH (TABLOCKX, HOLDLOCK);
+
+-- Держим exclusive lock 60 секунд
+WAITFOR DELAY '00:01:00';
+
+ROLLBACK TRANSACTION;
+GO
