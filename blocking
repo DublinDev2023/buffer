@@ -1,0 +1,679 @@
+/*
+    Performance blocking monitor for SQL Server
+
+    Creates/updates:
+      - Performance.BlockingLog
+      - Performance.BlockingMonitorState
+      - Performance.CaptureBlocking
+
+    Defaults:
+      @DatabaseNames             = N'Trans,SMS,Static'
+      @MinWaitMs                 = 50
+      @MinCaptureIntervalSeconds = 5
+
+    Notes:
+      - Database filtering is based on the ACTUAL lock resource database
+        (sys.dm_tran_locks.resource_database_id), not merely the database
+        containing the stored procedure.
+      - Procedure execution context is captured separately, so a procedure
+        in System can be shown while the blocked table is in Trans/SMS/Static.
+      - Pass @DatabaseNames = NULL to include all databases visible to the login.
+      - Pass a comma-separated list to override the default scope, e.g.
+        N'Trans,SMS,Static,AnotherDb'.
+      - Unknown database names in the list are ignored.
+      - The procedure self-throttles. It is therefore suitable for piggyback
+        calls from another procedure that may execute more frequently.
+*/
+
+SET NOCOUNT ON;
+SET XACT_ABORT ON;
+GO
+
+/* ============================================================
+   1. Schema
+   ============================================================ */
+IF NOT EXISTS
+(
+    SELECT 1
+    FROM sys.schemas
+    WHERE name = N'Performance'
+)
+BEGIN
+    EXEC(N'CREATE SCHEMA Performance AUTHORIZATION dbo;');
+END;
+GO
+
+/* ============================================================
+   2. Blocking log table
+   ============================================================ */
+IF OBJECT_ID(N'Performance.BlockingLog', N'U') IS NULL
+BEGIN
+    CREATE TABLE Performance.BlockingLog
+    (
+        Id                       bigint IDENTITY(1,1) NOT NULL
+            CONSTRAINT PK_Performance_BlockingLog PRIMARY KEY,
+
+        CapturedAt               datetime2(3) NOT NULL
+            CONSTRAINT DF_Performance_BlockingLog_CapturedAt
+            DEFAULT SYSUTCDATETIME(),
+
+        -- Execution context of the blocked request.
+        ProcedureDatabaseName    sysname NULL,
+        ProcedureSchemaName      sysname NULL,
+        ProcedureName            sysname NULL,
+
+        -- Actual lock resource.
+        ResourceDatabaseName     sysname NULL,
+        ResourceSchemaName       sysname NULL,
+        ResourceObjectName       sysname NULL,
+        ResourceType             nvarchar(60) NULL,
+        ResourceDescription      nvarchar(256) NULL,
+
+        -- Blocked session.
+        BlockedSessionId         smallint NOT NULL,
+        BlockedHostName          nvarchar(128) NULL,
+        BlockedProgramName       nvarchar(128) NULL,
+
+        -- Blocking session.
+        BlockingSessionId        smallint NOT NULL,
+        BlockingHostName         nvarchar(128) NULL,
+        BlockingProgramName      nvarchar(128) NULL,
+
+        -- Wait information.
+        WaitType                 nvarchar(60) NULL,
+        WaitTimeMs               int NULL,
+        WaitResource             nvarchar(256) NULL,
+
+        -- SQL context. Deliberately truncated.
+        BlockedStatement         nvarchar(2000) NULL,
+        BlockingStatement        nvarchar(2000) NULL
+    );
+END;
+GO
+
+/* Upgrade an older version of the table if it already exists. */
+IF COL_LENGTH(N'Performance.BlockingLog', N'ProcedureDatabaseName') IS NULL
+    ALTER TABLE Performance.BlockingLog ADD ProcedureDatabaseName sysname NULL;
+GO
+IF COL_LENGTH(N'Performance.BlockingLog', N'ProcedureSchemaName') IS NULL
+    ALTER TABLE Performance.BlockingLog ADD ProcedureSchemaName sysname NULL;
+GO
+IF COL_LENGTH(N'Performance.BlockingLog', N'ProcedureName') IS NULL
+    ALTER TABLE Performance.BlockingLog ADD ProcedureName sysname NULL;
+GO
+IF COL_LENGTH(N'Performance.BlockingLog', N'ResourceDatabaseName') IS NULL
+    ALTER TABLE Performance.BlockingLog ADD ResourceDatabaseName sysname NULL;
+GO
+IF COL_LENGTH(N'Performance.BlockingLog', N'ResourceSchemaName') IS NULL
+    ALTER TABLE Performance.BlockingLog ADD ResourceSchemaName sysname NULL;
+GO
+IF COL_LENGTH(N'Performance.BlockingLog', N'ResourceObjectName') IS NULL
+    ALTER TABLE Performance.BlockingLog ADD ResourceObjectName sysname NULL;
+GO
+IF COL_LENGTH(N'Performance.BlockingLog', N'ResourceType') IS NULL
+    ALTER TABLE Performance.BlockingLog ADD ResourceType nvarchar(60) NULL;
+GO
+IF COL_LENGTH(N'Performance.BlockingLog', N'ResourceDescription') IS NULL
+    ALTER TABLE Performance.BlockingLog ADD ResourceDescription nvarchar(256) NULL;
+GO
+
+IF NOT EXISTS
+(
+    SELECT 1
+    FROM sys.indexes
+    WHERE object_id = OBJECT_ID(N'Performance.BlockingLog')
+      AND name = N'IX_BlockingLog_CapturedAt'
+)
+BEGIN
+    CREATE INDEX IX_BlockingLog_CapturedAt
+        ON Performance.BlockingLog (CapturedAt);
+END;
+GO
+
+IF NOT EXISTS
+(
+    SELECT 1
+    FROM sys.indexes
+    WHERE object_id = OBJECT_ID(N'Performance.BlockingLog')
+      AND name = N'IX_BlockingLog_ResourceDatabase_CapturedAt'
+)
+BEGIN
+    CREATE INDEX IX_BlockingLog_ResourceDatabase_CapturedAt
+        ON Performance.BlockingLog (ResourceDatabaseName, CapturedAt);
+END;
+GO
+
+/* ============================================================
+   3. Small state table used only for self-throttling
+   ============================================================ */
+IF OBJECT_ID(N'Performance.BlockingMonitorState', N'U') IS NULL
+BEGIN
+    CREATE TABLE Performance.BlockingMonitorState
+    (
+        MonitorName      sysname NOT NULL
+            CONSTRAINT PK_Performance_BlockingMonitorState PRIMARY KEY,
+        LastCaptureAt    datetime2(3) NULL
+    );
+END;
+GO
+
+IF NOT EXISTS
+(
+    SELECT 1
+    FROM Performance.BlockingMonitorState
+    WHERE MonitorName = N'Default'
+)
+BEGIN
+    INSERT INTO Performance.BlockingMonitorState (MonitorName, LastCaptureAt)
+    VALUES (N'Default', NULL);
+END;
+GO
+
+/* ============================================================
+   4. Capture procedure
+   ============================================================ */
+CREATE OR ALTER PROCEDURE Performance.CaptureBlocking
+    @DatabaseNames nvarchar(4000) = N'Trans,SMS,Static',
+    @MinWaitMs int = 50,
+    @MinCaptureIntervalSeconds int = 5
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    IF @MinWaitMs < 0
+        SET @MinWaitMs = 0;
+
+    IF @MinCaptureIntervalSeconds < 0
+        SET @MinCaptureIntervalSeconds = 0;
+
+    DECLARE
+        @Now datetime2(3) = SYSUTCDATETIME(),
+        @LastCaptureAt datetime2(3),
+        @AppLockResult int;
+
+    /*
+        Prevent concurrent piggyback callers from all running the monitor.
+        Lock timeout 0 means monitoring will NEVER wait for another monitor
+        invocation; it simply returns.
+    */
+    EXEC @AppLockResult = sys.sp_getapplock
+        @Resource = N'Performance.CaptureBlocking',
+        @LockMode = N'Exclusive',
+        @LockOwner = N'Session',
+        @LockTimeout = 0;
+
+    IF @AppLockResult < 0
+        RETURN;
+
+    BEGIN TRY
+
+        SELECT @LastCaptureAt = LastCaptureAt
+        FROM Performance.BlockingMonitorState
+        WHERE MonitorName = N'Default';
+
+        IF @MinCaptureIntervalSeconds > 0
+           AND @LastCaptureAt IS NOT NULL
+           AND DATEDIFF_BIG(MILLISECOND, @LastCaptureAt, @Now)
+               < CONVERT(bigint, @MinCaptureIntervalSeconds) * 1000
+        BEGIN
+            EXEC sys.sp_releaseapplock
+                @Resource = N'Performance.CaptureBlocking',
+                @LockOwner = N'Session';
+            RETURN;
+        END;
+
+        /*
+            Update the timestamp even when no blocking is found.
+            This is what makes the self-throttle effective during quiet periods.
+        */
+        UPDATE Performance.BlockingMonitorState
+        SET LastCaptureAt = @Now
+        WHERE MonitorName = N'Default';
+
+        /* ----------------------------------------------------
+           Parse requested resource-database scope.
+           NULL means all databases.
+           ---------------------------------------------------- */
+        DECLARE @Scope TABLE
+        (
+            DatabaseId int NOT NULL PRIMARY KEY,
+            DatabaseName sysname NOT NULL
+        );
+
+        IF @DatabaseNames IS NOT NULL
+        BEGIN
+            INSERT INTO @Scope (DatabaseId, DatabaseName)
+            SELECT d.database_id, d.name
+            FROM sys.databases AS d
+            INNER JOIN
+            (
+                SELECT DISTINCT
+                    LTRIM(RTRIM(value)) AS DatabaseName
+                FROM STRING_SPLIT(@DatabaseNames, N',')
+                WHERE LTRIM(RTRIM(value)) <> N''
+            ) AS requested
+                ON requested.DatabaseName = d.name;
+        END;
+
+        /* ----------------------------------------------------
+           Stage current blocked requests and their WAITING lock.
+           Filtering is based on resource_database_id.
+           ---------------------------------------------------- */
+        CREATE TABLE #Capture
+        (
+            CaptureRowId               bigint IDENTITY(1,1) NOT NULL PRIMARY KEY,
+            CapturedAt                 datetime2(3) NOT NULL,
+
+            ProcedureDatabaseName      sysname NULL,
+            ProcedureSchemaName        sysname NULL,
+            ProcedureName              sysname NULL,
+
+            ResourceDatabaseId         int NULL,
+            ResourceDatabaseName       sysname NULL,
+            ResourceSchemaName         sysname NULL,
+            ResourceObjectName         sysname NULL,
+            ResourceType               nvarchar(60) NULL,
+            ResourceDescription        nvarchar(256) NULL,
+            ResourceAssociatedEntityId bigint NULL,
+
+            BlockedSessionId           smallint NOT NULL,
+            BlockedHostName            nvarchar(128) NULL,
+            BlockedProgramName         nvarchar(128) NULL,
+
+            BlockingSessionId          smallint NOT NULL,
+            BlockingHostName           nvarchar(128) NULL,
+            BlockingProgramName        nvarchar(128) NULL,
+
+            WaitType                   nvarchar(60) NULL,
+            WaitTimeMs                 int NULL,
+            WaitResource               nvarchar(256) NULL,
+
+            BlockedStatement           nvarchar(2000) NULL,
+            BlockingStatement          nvarchar(2000) NULL
+        );
+
+        INSERT INTO #Capture
+        (
+            CapturedAt,
+
+            ProcedureDatabaseName,
+            ProcedureSchemaName,
+            ProcedureName,
+
+            ResourceDatabaseId,
+            ResourceDatabaseName,
+            ResourceType,
+            ResourceDescription,
+            ResourceAssociatedEntityId,
+
+            BlockedSessionId,
+            BlockedHostName,
+            BlockedProgramName,
+
+            BlockingSessionId,
+            BlockingHostName,
+            BlockingProgramName,
+
+            WaitType,
+            WaitTimeMs,
+            WaitResource,
+
+            BlockedStatement,
+            BlockingStatement
+        )
+        SELECT DISTINCT
+            @Now,
+
+            DB_NAME(blocked_sql.dbid),
+            CASE
+                WHEN blocked_sql.objectid IS NOT NULL
+                 AND blocked_sql.objectid <> 0
+                 AND blocked_sql.dbid IS NOT NULL
+                THEN OBJECT_SCHEMA_NAME(blocked_sql.objectid, blocked_sql.dbid)
+            END,
+            CASE
+                WHEN blocked_sql.objectid IS NOT NULL
+                 AND blocked_sql.objectid <> 0
+                 AND blocked_sql.dbid IS NOT NULL
+                THEN OBJECT_NAME(blocked_sql.objectid, blocked_sql.dbid)
+            END,
+
+            l.resource_database_id,
+            DB_NAME(l.resource_database_id),
+            l.resource_type,
+            LEFT(l.resource_description, 256),
+            l.resource_associated_entity_id,
+
+            r.session_id,
+            blocked_s.host_name,
+            blocked_s.program_name,
+
+            r.blocking_session_id,
+            blocker_s.host_name,
+            blocker_s.program_name,
+
+            r.wait_type,
+            r.wait_time,
+            LEFT(r.wait_resource, 256),
+
+            LEFT
+            (
+                CASE
+                    WHEN blocked_sql.text IS NULL THEN NULL
+                    ELSE SUBSTRING
+                    (
+                        blocked_sql.text,
+                        (r.statement_start_offset / 2) + 1,
+                        CASE
+                            WHEN r.statement_end_offset = -1
+                                THEN ((DATALENGTH(blocked_sql.text)
+                                      - r.statement_start_offset) / 2) + 1
+                            ELSE ((r.statement_end_offset
+                                   - r.statement_start_offset) / 2) + 1
+                        END
+                    )
+                END,
+                2000
+            ),
+
+            LEFT(blocker_sql.text, 2000)
+
+        FROM sys.dm_exec_requests AS r
+
+        INNER JOIN sys.dm_exec_sessions AS blocked_s
+            ON blocked_s.session_id = r.session_id
+
+        LEFT JOIN sys.dm_exec_sessions AS blocker_s
+            ON blocker_s.session_id = r.blocking_session_id
+
+        LEFT JOIN sys.dm_exec_requests AS blocker_r
+            ON blocker_r.session_id = r.blocking_session_id
+
+        LEFT JOIN sys.dm_exec_connections AS blocker_c
+            ON blocker_c.session_id = r.blocking_session_id
+
+        /*
+            A blocked request normally has a waiting lock row here.
+            Joining to request_status = WAIT gives us the actual lock resource
+            and, crucially, resource_database_id.
+        */
+        INNER JOIN sys.dm_tran_locks AS l
+            ON l.request_session_id = r.session_id
+           AND l.request_status = N'WAIT'
+
+        OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) AS blocked_sql
+
+        OUTER APPLY sys.dm_exec_sql_text
+        (
+            COALESCE(blocker_r.sql_handle, blocker_c.most_recent_sql_handle)
+        ) AS blocker_sql
+
+        WHERE
+            r.blocking_session_id > 0
+            AND r.wait_type LIKE N'LCK_M_%'
+            AND r.wait_time >= @MinWaitMs
+            AND
+            (
+                @DatabaseNames IS NULL
+                OR EXISTS
+                (
+                    SELECT 1
+                    FROM @Scope AS s
+                    WHERE s.DatabaseId = l.resource_database_id
+                )
+            );
+
+        /* ----------------------------------------------------
+           Resolve lock resource -> schema/object in each
+           resource database.
+
+           Most queue contention is expected to be KEY/PAGE/RID/
+           HOBT/OBJECT. Other resource types remain logged with
+           ResourceType/Description/WaitResource as fallback.
+           ---------------------------------------------------- */
+        DECLARE
+            @ResourceDbId int,
+            @ResourceDbName sysname,
+            @Sql nvarchar(max);
+
+        DECLARE ResourceDbCursor CURSOR LOCAL FAST_FORWARD FOR
+            SELECT DISTINCT ResourceDatabaseId, ResourceDatabaseName
+            FROM #Capture
+            WHERE ResourceDatabaseId IS NOT NULL
+              AND ResourceDatabaseName IS NOT NULL;
+
+        OPEN ResourceDbCursor;
+
+        FETCH NEXT FROM ResourceDbCursor
+            INTO @ResourceDbId, @ResourceDbName;
+
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            /*
+                QUOTENAME is used for the database identifier and the name
+                originates from sys.databases, not directly from user input.
+            */
+            SET @Sql = N'
+                UPDATE c
+                SET
+                    ResourceSchemaName = s.name,
+                    ResourceObjectName = o.name
+                FROM #Capture AS c
+                INNER JOIN ' + QUOTENAME(@ResourceDbName) + N'.sys.objects AS o
+                    ON
+                    (
+                        c.ResourceType = N''OBJECT''
+                        AND o.object_id =
+                            TRY_CONVERT(int, c.ResourceAssociatedEntityId)
+                    )
+                INNER JOIN ' + QUOTENAME(@ResourceDbName) + N'.sys.schemas AS s
+                    ON s.schema_id = o.schema_id
+                WHERE c.ResourceDatabaseId = @DbId
+                  AND c.ResourceObjectName IS NULL;
+
+                UPDATE c
+                SET
+                    ResourceSchemaName = s.name,
+                    ResourceObjectName = o.name
+                FROM #Capture AS c
+                INNER JOIN ' + QUOTENAME(@ResourceDbName) + N'.sys.partitions AS p
+                    ON p.hobt_id = c.ResourceAssociatedEntityId
+                INNER JOIN ' + QUOTENAME(@ResourceDbName) + N'.sys.objects AS o
+                    ON o.object_id = p.object_id
+                INNER JOIN ' + QUOTENAME(@ResourceDbName) + N'.sys.schemas AS s
+                    ON s.schema_id = o.schema_id
+                WHERE c.ResourceDatabaseId = @DbId
+                  AND c.ResourceObjectName IS NULL
+                  AND c.ResourceType IN
+                      (N''KEY'', N''PAGE'', N''RID'', N''HOBT'');
+            ';
+
+            BEGIN TRY
+                EXEC sys.sp_executesql
+                    @Sql,
+                    N'@DbId int',
+                    @DbId = @ResourceDbId;
+            END TRY
+            BEGIN CATCH
+                /*
+                    Object-name resolution is best-effort. Lack of metadata
+                    permission in one resource database must not break the
+                    caller that is piggybacking this monitor.
+                */
+            END CATCH;
+
+            FETCH NEXT FROM ResourceDbCursor
+                INTO @ResourceDbId, @ResourceDbName;
+        END;
+
+        CLOSE ResourceDbCursor;
+        DEALLOCATE ResourceDbCursor;
+
+        /* ----------------------------------------------------
+           Persist snapshot.
+           ---------------------------------------------------- */
+        INSERT INTO Performance.BlockingLog
+        (
+            CapturedAt,
+
+            ProcedureDatabaseName,
+            ProcedureSchemaName,
+            ProcedureName,
+
+            ResourceDatabaseName,
+            ResourceSchemaName,
+            ResourceObjectName,
+            ResourceType,
+            ResourceDescription,
+
+            BlockedSessionId,
+            BlockedHostName,
+            BlockedProgramName,
+
+            BlockingSessionId,
+            BlockingHostName,
+            BlockingProgramName,
+
+            WaitType,
+            WaitTimeMs,
+            WaitResource,
+
+            BlockedStatement,
+            BlockingStatement
+        )
+        SELECT
+            CapturedAt,
+
+            ProcedureDatabaseName,
+            ProcedureSchemaName,
+            ProcedureName,
+
+            ResourceDatabaseName,
+            ResourceSchemaName,
+            ResourceObjectName,
+            ResourceType,
+            ResourceDescription,
+
+            BlockedSessionId,
+            BlockedHostName,
+            BlockedProgramName,
+
+            BlockingSessionId,
+            BlockingHostName,
+            BlockingProgramName,
+
+            WaitType,
+            WaitTimeMs,
+            WaitResource,
+
+            BlockedStatement,
+            BlockingStatement
+        FROM #Capture;
+
+        EXEC sys.sp_releaseapplock
+            @Resource = N'Performance.CaptureBlocking',
+            @LockOwner = N'Session';
+
+    END TRY
+    BEGIN CATCH
+
+        /*
+            Monitoring should not leave its application lock behind if an
+            unexpected error occurs.
+        */
+        EXEC sys.sp_releaseapplock
+            @Resource = N'Performance.CaptureBlocking',
+            @LockOwner = N'Session';
+
+        THROW;
+    END CATCH;
+END;
+GO
+
+/* ============================================================
+   5. Verification
+   ============================================================ */
+SELECT
+    OBJECT_SCHEMA_NAME(object_id) AS SchemaName,
+    name AS ObjectName,
+    type_desc AS ObjectType
+FROM sys.objects
+WHERE object_id IN
+(
+    OBJECT_ID(N'Performance.BlockingLog'),
+    OBJECT_ID(N'Performance.BlockingMonitorState'),
+    OBJECT_ID(N'Performance.CaptureBlocking')
+)
+ORDER BY ObjectType, ObjectName;
+GO
+
+/* ============================================================
+   SAMPLE CALLS
+   ============================================================
+
+-- Normal piggyback call.
+-- Scope: Trans, SMS, Static
+-- Minimum observed lock wait: 50 ms
+-- Maximum actual capture rate: once every 5 seconds
+EXEC Performance.CaptureBlocking;
+
+
+-- Same defaults, written explicitly:
+EXEC Performance.CaptureBlocking
+    @DatabaseNames = N'Trans,SMS,Static',
+    @MinWaitMs = 50,
+    @MinCaptureIntervalSeconds = 5;
+
+
+-- Override scope and add another data database:
+EXEC Performance.CaptureBlocking
+    @DatabaseNames = N'Trans,SMS,Static,AnotherDb';
+
+
+-- Include System as a RESOURCE database as well:
+-- (Normally unnecessary if System only stores procedures.)
+EXEC Performance.CaptureBlocking
+    @DatabaseNames = N'System,Trans,SMS,Static';
+
+
+-- Monitor every visible resource database:
+EXEC Performance.CaptureBlocking
+    @DatabaseNames = NULL;
+
+
+-- More aggressive short diagnostic run:
+EXEC Performance.CaptureBlocking
+    @DatabaseNames = N'Trans,SMS,Static',
+    @MinWaitMs = 20,
+    @MinCaptureIntervalSeconds = 2;
+
+
+-- Review newest captures:
+SELECT TOP (200)
+    *
+FROM Performance.BlockingLog
+ORDER BY CapturedAt DESC, Id DESC;
+
+
+-- Useful summary:
+SELECT
+    ResourceDatabaseName,
+    ResourceSchemaName,
+    ResourceObjectName,
+    ProcedureDatabaseName,
+    ProcedureSchemaName,
+    ProcedureName,
+    COUNT(*) AS BlockingSamples,
+    MAX(WaitTimeMs) AS MaxObservedWaitMs,
+    AVG(CONVERT(bigint, WaitTimeMs)) AS AvgObservedWaitMs
+FROM Performance.BlockingLog
+GROUP BY
+    ResourceDatabaseName,
+    ResourceSchemaName,
+    ResourceObjectName,
+    ProcedureDatabaseName,
+    ProcedureSchemaName,
+    ProcedureName
+ORDER BY MaxObservedWaitMs DESC, BlockingSamples DESC;
+
+*/
